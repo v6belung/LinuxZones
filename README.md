@@ -20,6 +20,8 @@ Window zone snapping for Linux — the core FancyZones workflow from Windows Pow
 sudo apt install ./linuxzones_*.deb
 ```
 
+Each release also ships a `.sha256` file; to verify the download first: `sha256sum -c linuxzones_*_all.deb.sha256`.
+
 That's it — dependencies are installed automatically and LinuxZones starts on your next login. To start it immediately, launch it from the application menu.
 
 **All other distros** — clone and run the installer:
@@ -132,6 +134,8 @@ pgrep -x linuxzones      # check if running
 pkill -x linuxzones      # stop (or restart after a config change)
 linuxzones                # start again
 ```
+
+Stopping with `pkill` (or logging out, or uninstalling the `.deb`) hands any cleared `Super+Arrow` shortcut back to the desktop first.
 
 ## Logs
 
@@ -250,6 +254,8 @@ sudo apt install python3-tk
 ```
 
 Zone values are fractions (0.0–1.0). The `name` field is optional and used as the zone label in the overlay.
+
+When editing the file by hand: a malformed zone or layout is skipped on load (unknown extra keys are ignored), not the whole file — the rest of your config is kept. Check the log if a zone goes missing.
 
 `kbd_move` enables Super+Arrow zone navigation. `kbd_move_saved_bindings` is managed automatically — it records the desktop's original `Super+Arrow` shortcut(s) so they can be restored when the feature is disabled.
 
