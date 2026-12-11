@@ -20,6 +20,7 @@ overlay via a thread-safe queue.Queue.
 
 import ast
 import queue
+import re
 import subprocess
 import time
 from typing import Dict, List, Optional, Tuple, Union
@@ -31,7 +32,7 @@ import Xlib.protocol.rq as rq
 import Xlib.protocol.event as xevent
 import Xlib.Xatom
 
-from .zones import Layout, MonitorInfo
+from .zones import Layout, MonitorInfo, get_monitors
 
 DRAG_THRESHOLD = 8     # px of movement before left-drag is considered active
 SNAP_DELAY     = 0.10  # seconds to wait after faking button-1 release
@@ -72,6 +73,10 @@ _ARROW_KEYSYMS = {
 # the WM also acting.  See _free_super_arrows / _restore_super_arrows.
 _WM_KEYBINDINGS_SCHEMA = "org.cinnamon.desktop.keybindings.wm"
 _SUPER_ARROW_ACCELS = ("<Super>Left", "<Super>Right", "<Super>Up", "<Super>Down")
+# Shape of a gsettings key name.  Keys restored from the (user-editable)
+# config must match this AND exist in the schema, so a tampered config can't
+# smuggle option-like arguments or unknown keys into a gsettings call.
+_GSETTINGS_KEY_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 
 
 def _contains(geom, x: int, y: int) -> bool:
@@ -121,6 +126,13 @@ class ZoneDaemon:
         self._multi = bool(self._monitors and len(self._monitors) > 1)
         # Tracks which monitor the cursor is currently on (set in _zone_at).
         self._current_monitor: Optional[MonitorInfo] = None
+        # Monitor name of the zone last sent to the overlay (dedupes highlights).
+        self._last_mon_name: Optional[str] = None
+        # RandR output-name atom → name, so re-reading monitors on every
+        # overlay activation costs one round trip, not one per monitor.
+        self._atom_names: Dict[int, str] = {}
+        # Last ("geometry", …) payload sent to the UI; resent only on change.
+        self._sent_geometry = None
 
         # Two separate Display connections are required:
         #   record_dpy  – owned by the RECORD blocking loop
@@ -213,6 +225,10 @@ class ZoneDaemon:
         # event subscription must change.  See run() / update_mod_snap().
         self._ctx = None
         self._reconfigure_requested: bool = False
+        # True while the RECORD range includes MotionNotify.  Motion is only
+        # subscribed while the overlay is up (see _set_motion): otherwise
+        # every mouse move on the desktop would wake this process.
+        self._motion_on: bool = False
 
     def _resolve_mod_keycodes(self, mod_key: str) -> frozenset:
         """Map a canonical modifier name to its hardware keycodes (L and R)."""
@@ -271,6 +287,37 @@ class ZoneDaemon:
         except Exception:
             pass
         return 0, 0, self.screen_w, self.screen_h
+
+    def _refresh_geometry(self) -> None:
+        """Re-read screen size, work area and monitors; tell the UI on change.
+
+        Called when the overlay opens and on a keyboard move — the moments the
+        geometry is about to be used — so a resolution change or monitor
+        hotplug is picked up without a restart.  Costs a few round trips on
+        the existing ctrl_dpy (no new connections).  The UI is sent a
+        ``("geometry", screen_w, screen_h, (wx, wy, ww, wh), monitors)``
+        message only when something changed, so the overlay doesn't have to
+        query X itself before showing.
+        """
+        try:
+            g = self.root.get_geometry()
+            self.screen_w, self.screen_h = int(g.width), int(g.height)
+        except Exception:
+            pass
+        work = self._get_work_area()
+        self._work_x, self._work_y, self._work_w, self._work_h = work
+        try:
+            monitors = get_monitors(self.ctrl_dpy, (self.screen_w, self.screen_h),
+                                    self._atom_names)
+        except Exception:
+            monitors = None
+        if monitors:
+            self._monitors = monitors
+            self._multi = len(monitors) > 1
+        geom = (self.screen_w, self.screen_h, tuple(work), list(self._monitors))
+        if geom != self._sent_geometry:
+            self._sent_geometry = geom
+            self.ui_queue.put(("geometry",) + geom)
 
     def _monitor_at(self, root_x: int, root_y: int) -> Optional[MonitorInfo]:
         """Return the monitor containing (root_x, root_y), or None."""
@@ -606,7 +653,7 @@ class ZoneDaemon:
 
         Polls _NET_CLIENT_LIST for a newly managed client from the same process
         as the drag source (so an unrelated window opening meanwhile is never
-        grabbed).  If instead the drag window itself has now moved, the WM was
+        grabbed; if the source has no _NET_WM_PID, no new window is taken).  If instead the drag window itself has now moved, the WM was
         doing a non-opaque (wireframe) move that only commits on release —
         snap that window as usual.  Otherwise (e.g. a file or text drag dropped
         somewhere) return None: there is nothing to snap.
@@ -617,11 +664,16 @@ class ZoneDaemon:
         """
         deadline = time.monotonic() + DROP_WAIT
         while True:
-            for wid in self._client_ids():
+            # Without the source's _NET_WM_PID a new window can't be
+            # attributed to the drop, so never grab one (it could belong to
+            # any app that happens to open a window meanwhile); only the
+            # wireframe-move case below can still apply.
+            new_ids = self._client_ids() if src_pid is not None else []
+            for wid in new_ids:
                 if wid in before:
                     continue
                 win = self.ctrl_dpy.create_resource_object("window", wid)
-                if src_pid is not None and self._wm_pid(win) != src_pid:
+                if self._wm_pid(win) != src_pid:
                     continue
                 print(f"[linuxzones] in-app drag: snapping new window 0x{wid:x}")
                 time.sleep(DROP_SETTLE)
@@ -811,6 +863,7 @@ class ZoneDaemon:
 
         In multi-monitor mode this is the monitor under the point and its
         per-monitor layout; otherwise the work area and the active layout.
+        Uses the geometry cached by the last ``_refresh_geometry``.
         """
         if self._multi:
             mon = self._monitor_at(int(cx), int(cy))
@@ -818,8 +871,8 @@ class ZoneDaemon:
                 mon = self._monitors[0]
             if mon is not None:
                 return self._layout_for_monitor(mon), mon.x, mon.y, mon.w, mon.h, mon
-        wx, wy, ww, wh = self._get_work_area()
-        return self.layout, wx, wy, ww, wh, None
+        return (self.layout, self._work_x, self._work_y,
+                self._work_w, self._work_h, None)
 
     def _on_move_key(self, direction: str) -> None:
         """Move the active window to the next zone in ``direction``.
@@ -835,6 +888,7 @@ class ZoneDaemon:
         geom = self._abs_geometry(win)
         if geom is None:
             return
+        self._refresh_geometry()   # pick up hotplug / resolution changes
         ax, ay, aw, ah = geom
         cx, cy = ax + aw / 2.0, ay + ah / 2.0
 
@@ -941,6 +995,51 @@ class ZoneDaemon:
 
     # ------------------------------------------------------------------ event handling
 
+    def _window_moved(self) -> bool:
+        """True only when the drag window's position is known AND has moved."""
+        if self._drag_win is None or self._drag_geom is None:
+            return False
+        cur = self._abs_geometry(self._drag_win)
+        if cur is None:
+            return False
+        return (abs(cur[0] - self._drag_geom[0]) > MOVE_TOL or
+                abs(cur[1] - self._drag_geom[1]) > MOVE_TOL)
+
+    def _promote_drag(self, event) -> None:
+        """BUTTON1_DOWN → DRAGGING, judged when a trigger (B3/modifier) is pressed.
+
+        Motion is not subscribed outside the overlay (see _set_motion), so the
+        drag threshold is measured from the trigger event's own pointer
+        position.  A drag that wandered off and came back near its start
+        point still counts if the window itself has moved.
+        """
+        if self._state != _State.BUTTON1_DOWN:
+            return
+        dx = abs(event.root_x - self._btn1_x)
+        dy = abs(event.root_y - self._btn1_y)
+        if dx > DRAG_THRESHOLD or dy > DRAG_THRESHOLD or self._window_moved():
+            self._state = _State.DRAGGING
+
+    def _open_overlay(self, event, by_mod: bool) -> None:
+        """Enter OVERLAY_ACTIVE: refresh geometry, highlight, show, track motion."""
+        self._overlay_by_mod = by_mod
+        self._state = _State.OVERLAY_ACTIVE
+        self._refresh_geometry()
+        zone_idx = self._zone_at(event.root_x, event.root_y)
+        self._last_zone = zone_idx
+        mon_name = self._current_monitor.name if self._current_monitor else None
+        self._last_mon_name = mon_name
+        # Highlight BEFORE show, so the overlay maps already showing the
+        # right zone instead of flashing the previous drag's highlight.
+        self.ui_queue.put(("highlight", zone_idx, mon_name))
+        self.ui_queue.put(("show",))
+        self._set_motion(True)
+
+    def _close_overlay(self) -> None:
+        """Hide the overlay and stop receiving motion."""
+        self.ui_queue.put(("hide",))
+        self._set_motion(False)
+
     def _release_zone(self, event) -> Optional[Union[int, Tuple[int, int]]]:
         """Zone to snap to when a trigger (B3 or modifier) is released.
 
@@ -984,14 +1083,9 @@ class ZoneDaemon:
             if self._mod_held or _ev_time(event) == self._mod_last_release_time:
                 return
             self._mod_held = True
+            self._promote_drag(event)
             if self._state == _State.DRAGGING and self._is_window_drag():
-                self._overlay_by_mod = True
-                self._state = _State.OVERLAY_ACTIVE
-                zone_idx = self._zone_at(event.root_x, event.root_y)
-                self._last_zone = zone_idx
-                mon_name = self._current_monitor.name if self._current_monitor else None
-                self.ui_queue.put(("show",))
-                self.ui_queue.put(("highlight", zone_idx, mon_name))
+                self._open_overlay(event, by_mod=True)
             return
 
         elif etype == X.KeyRelease:
@@ -1008,7 +1102,7 @@ class ZoneDaemon:
             if self._state == _State.OVERLAY_ACTIVE and self._overlay_by_mod:
                 # Modifier released → snap and hide overlay.
                 zone_idx = self._release_zone(event)
-                self.ui_queue.put(("hide",))
+                self._close_overlay()
                 self._state = _State.DRAGGING
                 self._overlay_by_mod = False
                 if zone_idx is not None:
@@ -1035,18 +1129,14 @@ class ZoneDaemon:
                     self._drag_geom, event.root_x, event.root_y)
                 self._b1_held   = True
 
-            elif btn == 3 and (
-                    self._state == _State.OVERLAY_ACTIVE or
-                    (self._state == _State.DRAGGING and self._is_window_drag())):
-                # Right pressed while dragging → show overlay (B3 takes ownership;
-                # any in-progress modifier-triggered overlay is handed over to B3).
-                self._state = _State.OVERLAY_ACTIVE
-                self._overlay_by_mod = False
-                zone_idx = self._zone_at(event.root_x, event.root_y)
-                self._last_zone = zone_idx
-                mon_name = self._current_monitor.name if self._current_monitor else None
-                self.ui_queue.put(("show",))
-                self.ui_queue.put(("highlight", zone_idx, mon_name))
+            elif btn == 3:
+                self._promote_drag(event)
+                if self._state == _State.OVERLAY_ACTIVE or (
+                        self._state == _State.DRAGGING and self._is_window_drag()):
+                    # Right pressed while dragging → show overlay (B3 takes
+                    # ownership; any in-progress modifier-triggered overlay is
+                    # handed over to B3).
+                    self._open_overlay(event, by_mod=False)
 
         elif etype == X.ButtonRelease:
             btn = event.detail
@@ -1054,7 +1144,7 @@ class ZoneDaemon:
             if btn == 3 and self._state == _State.OVERLAY_ACTIVE and not self._overlay_by_mod:
                 # Right released (and overlay was B3-triggered) → snap, hide overlay.
                 zone_idx = self._release_zone(event)
-                self.ui_queue.put(("hide",))
+                self._close_overlay()
                 self._state = _State.DRAGGING
                 if zone_idx is not None:
                     self._snap(zone_idx)
@@ -1096,7 +1186,7 @@ class ZoneDaemon:
             if self._state == _State.OVERLAY_ACTIVE:
                 zone_idx = self._zone_at(event.root_x, event.root_y)
                 mon_name = self._current_monitor.name if self._current_monitor else None
-                if zone_idx != self._last_zone or mon_name != getattr(self, "_last_mon_name", None):
+                if zone_idx != self._last_zone or mon_name != self._last_mon_name:
                     self._last_zone = zone_idx
                     self._last_mon_name = mon_name
                     self.ui_queue.put(("highlight", zone_idx, mon_name))
@@ -1118,20 +1208,28 @@ class ZoneDaemon:
             # slow Xlib binary parser.  The low 7 bits (mask off the synthetic
             # event flag at bit 7) give the core X event number.
             raw_type = data[0] & 0x7f
-            # Skip MotionNotify (6) events only while fully IDLE (no button held)
-            # — there is nothing to track, so they are pure noise.  At
-            # BUTTON1_DOWN motion MUST flow through: _handle() promotes
-            # BUTTON1_DOWN → DRAGGING precisely by measuring motion past the drag
-            # threshold, so filtering it here would break drag detection (and
-            # therefore the overlay and snapping entirely).
-            if raw_type == X.MotionNotify and self._state == _State.IDLE:
-                data = data[32:]
-                continue
-            # Skip keyboard events entirely when no keyboard feature is on.
-            if raw_type in (X.KeyPress, X.KeyRelease) and \
-                    not (self._mod_snap or self._kbd_move):
-                data = data[32:]
-                continue
+            if raw_type == X.MotionNotify:
+                # Motion only matters while the overlay is up (highlighting);
+                # drag detection is done on the trigger press (_promote_drag).
+                # Outside the overlay it is normally not even subscribed —
+                # this drops the stragglers around a range switch.  Within a
+                # run of consecutive motions only the last is parsed: the
+                # earlier ones are superseded and no other event sits between
+                # them whose handling could depend on them.
+                if self._state != _State.OVERLAY_ACTIVE or \
+                        (len(data) >= 64 and (data[32] & 0x7f) == X.MotionNotify):
+                    data = data[32:]
+                    continue
+            elif raw_type in (X.KeyPress, X.KeyRelease):
+                # Byte 1 of a key event is its keycode: drop every key that is
+                # neither the snap modifier nor (with kbd_move) an arrow before
+                # paying for a full parse — i.e. almost all typing.
+                kc = data[1]
+                if not (self._mod_snap or self._kbd_move) or not (
+                        kc in self._mod_keycodes or
+                        (self._kbd_move and kc in self._arrow_keycodes)):
+                    data = data[32:]
+                    continue
             try:
                 event, data = rq.EventField(None).parse_binary_value(
                     data, self.record_dpy.display, None, None)
@@ -1151,18 +1249,22 @@ class ZoneDaemon:
         When both are off — the default — the range starts at ButtonPress=4, so
         keystrokes typed in other applications are never delivered to this
         process at all (principle of least privilege: we do not subscribe to a
-        global keystroke feed we have no use for).
+        global keystroke feed we have no use for).  Likewise MotionNotify is
+        included only while the overlay is up (``_motion_on``).
         """
         first_event = X.KeyPress if (self._mod_snap or self._kbd_move) else X.ButtonPress
+        # MotionNotify (6) is the last event type in the range only while the
+        # overlay is up; otherwise the range stops at ButtonRelease (5).
+        last_event = X.MotionNotify if self._motion_on else X.ButtonRelease
         return {
             "core_requests":    (0, 0),
             "core_replies":     (0, 0),
             "ext_requests":     (0, 0, 0, 0),
             "ext_replies":      (0, 0, 0, 0),
             "delivered_events": (0, 0),
-            # ButtonPress=4, ButtonRelease=5, MotionNotify=6.
-            # KeyPress=2 / KeyRelease=3 are included only when modifier snap is on.
-            "device_events":    (first_event, X.MotionNotify),
+            # ButtonPress=4, ButtonRelease=5, MotionNotify=6 (overlay only).
+            # KeyPress=2 / KeyRelease=3 only when a keyboard feature is on.
+            "device_events":    (first_event, last_event),
             "errors":           (0, 0),
             "client_started":   False,
             "client_died":      False,
@@ -1200,10 +1302,28 @@ class ZoneDaemon:
             if not self._reconfigure_requested:
                 return   # display closed / error — do not respin the loop
 
-    @property
-    def is_dragging(self) -> bool:
-        """True whenever a left-drag is in progress (overlay may appear soon)."""
-        return self._state != _State.IDLE
+    def _set_motion(self, on: bool) -> None:
+        """Subscribe to (or drop) MotionNotify on the live RECORD context.
+
+        RecordRegisterClients on an enabled context *replaces* the client's
+        ranges in place (verified against the X.org server), so the range is
+        switched without disabling the context — no window in which a button
+        release could be lost — and costs one async request.  Runs on the
+        RECORD thread, which already owns ctrl_dpy.  With no live context the
+        flag alone is updated; run() builds the next context from it.
+        """
+        if on == self._motion_on:
+            return
+        self._motion_on = on
+        ctx = self._ctx
+        if ctx is None:
+            return
+        try:
+            self.ctrl_dpy.record_register_clients(
+                ctx, 0, [record.AllClients], [self._record_spec()])
+            self.ctrl_dpy.flush()
+        except Exception as e:
+            print(f"[linuxzones] RECORD motion {'on' if on else 'off'} failed: {e}")
 
     def update_layout(self, layout: Layout) -> None:
         """Thread-safe layout swap."""
@@ -1327,6 +1447,25 @@ def _parse_accel_list(value: str) -> Optional[list]:
     return result if isinstance(result, list) else None
 
 
+def _wm_keybindings() -> Optional[Dict[str, str]]:
+    """Every key of the WM keybindings schema → its raw gsettings value.
+
+    One ``gsettings list-recursively`` call instead of one ``get`` per key
+    (93 process spawns on Cinnamon).  None when gsettings is unavailable.
+    Output lines look like ``<schema> <key> <value>``; lines for any other
+    schema are ignored.
+    """
+    out = _gsettings("list-recursively", _WM_KEYBINDINGS_SCHEMA)
+    if out is None:
+        return None
+    result: Dict[str, str] = {}
+    for line in out.splitlines():
+        parts = line.split(" ", 2)
+        if len(parts) == 3 and parts[0] == _WM_KEYBINDINGS_SCHEMA:
+            result[parts[1]] = parts[2]
+    return result
+
+
 def _free_super_arrows(existing_saved: dict) -> dict:
     """Strip the Super+Arrow accelerators from Cinnamon's WM keybindings.
 
@@ -1337,14 +1476,11 @@ def _free_super_arrows(existing_saved: dict) -> dict:
     verbatim rather than re-recorded, so a crash that left the keys already
     cleared can never overwrite the true originals with empty lists.
     """
-    listing = _gsettings("list-keys", _WM_KEYBINDINGS_SCHEMA)
-    if listing is None:
+    bindings = _wm_keybindings()
+    if bindings is None:
         return dict(existing_saved)
     saved = dict(existing_saved)
-    for key in listing.split():
-        cur = _gsettings("get", _WM_KEYBINDINGS_SCHEMA, key)
-        if cur is None:
-            continue
+    for key, cur in bindings.items():
         accels = _parse_accel_list(cur)
         if accels is None:
             continue
@@ -1357,6 +1493,21 @@ def _free_super_arrows(existing_saved: dict) -> dict:
 
 
 def _restore_super_arrows(saved: dict) -> None:
-    """Write the snapshotted accelerator lists back; Muffin re-grabs live."""
+    """Write the snapshotted accelerator lists back; Muffin re-grabs live.
+
+    ``saved`` comes from the user-editable config, so each entry is checked
+    before it reaches gsettings: the key must look like a gsettings key name
+    and (when the schema can be listed) exist in the schema, and the value
+    must be a list of strings.  Anything else is skipped with a log line.
+    """
+    bindings = _wm_keybindings()
     for key, accels in saved.items():
+        if not (isinstance(key, str) and _GSETTINGS_KEY_RE.match(key)) or \
+                (bindings is not None and key not in bindings):
+            print(f"[linuxzones] not restoring unknown WM keybinding {key!r}")
+            continue
+        if not isinstance(accels, (list, tuple)) or \
+                not all(isinstance(a, str) for a in accels):
+            print(f"[linuxzones] not restoring malformed WM keybinding {key!r}")
+            continue
         _gsettings("set", _WM_KEYBINDINGS_SCHEMA, key, str(list(accels)))

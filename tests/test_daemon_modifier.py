@@ -118,10 +118,24 @@ def test_modifier_press_ignored_when_disabled(make_daemon):
 
 def test_modifier_press_ignored_when_not_dragging(make_daemon):
     d = make_daemon(state=_State.BUTTON1_DOWN, mod_snap=True)
-    d._handle(make_event(X.KeyPress, detail=50, root_x=100, root_y=500))
+    d._btn1_x, d._btn1_y = 100, 500
+    # Pointer still within DRAG_THRESHOLD of the B1 press → not a drag.
+    d._handle(make_event(X.KeyPress, detail=50, root_x=103, root_y=502))
     # _mod_held is set, but no overlay until a drag is in progress.
     assert d._state == _State.BUTTON1_DOWN
     assert drain(d.ui_queue) == []
+
+
+def test_modifier_press_past_threshold_promotes_and_opens_overlay(make_daemon):
+    """No motion is recorded outside the overlay, so the drag threshold is
+    judged from the modifier press's own pointer position."""
+    d = make_daemon(state=_State.BUTTON1_DOWN, mod_snap=True)
+    d._btn1_x, d._btn1_y = 100, 500
+    d._press_on_frame = True
+    d._handle(make_event(X.KeyPress, detail=50, root_x=300, root_y=500))
+    assert d._state == _State.OVERLAY_ACTIVE
+    assert d._overlay_by_mod is True
+    assert ("show",) in drain(d.ui_queue)
 
 
 def test_non_modifier_key_ignored(make_daemon):

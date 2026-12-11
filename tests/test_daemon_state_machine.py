@@ -65,8 +65,11 @@ def test_b3_press_while_dragging_shows_overlay(make_daemon):
 
 def test_b3_press_ignored_when_not_dragging(make_daemon):
     d = make_daemon(state=_State.BUTTON1_DOWN)
+    d._btn1_x, d._btn1_y = 100, 500
 
-    d._handle(make_event(X.ButtonPress, detail=3, root_x=100, root_y=500))
+    # Within DRAG_THRESHOLD of the B1 press, window not moved → no drag.
+    d._handle(make_event(X.ButtonPress, detail=3, root_x=100 + DRAG_THRESHOLD,
+                         root_y=500))
 
     assert d._state == _State.BUTTON1_DOWN
     assert drain(d.ui_queue) == []

@@ -86,6 +86,11 @@ def make_daemon(halves_layout):
         # RECORD context bookkeeping
         d._ctx = None
         d._reconfigure_requested = False
+        d._motion_on = False        # MotionNotify subscribed (overlay up)
+
+        # Geometry refresh bookkeeping (see _refresh_geometry)
+        d._atom_names    = {}
+        d._sent_geometry = None
 
         # Pretend display object for _record_callback's parse call (only its
         # `.display` attribute is read, and only by the binary parser, which
@@ -102,6 +107,8 @@ def make_daemon(halves_layout):
         d._managed_window_at = lambda: SimpleNamespace(id=0xABCDEF)
         d._abs_geometry = lambda win: None
         d._dnd_active = lambda: False
+        # Re-reads screen/work area/monitors from X; tests that care replace it.
+        d._refresh_geometry = lambda: None
         d._snap = lambda zone_idx: d.__dict__.setdefault("_snap_calls", []).append(zone_idx)
 
         return d
