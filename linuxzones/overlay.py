@@ -46,7 +46,7 @@ class ZoneOverlay:
         self.work_h    = work_h if work_h > 0 else screen_h
 
         # Multi-monitor state
-        self._monitors:        List[MonitorInfo]  = monitors or []
+        self._monitors:        List[MonitorInfo]  = list(monitors or [])
         self._monitor_layouts: Dict[str, str]     = monitor_layouts or {}
         self._layouts:         Dict[str, "Layout"] = layouts or {}
         self._multi           = bool(self._monitors and len(self._monitors) > 1)
@@ -67,16 +67,6 @@ class ZoneOverlay:
     def _build(self):
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
-        if self._multi:
-            # Span the full virtual screen so all monitors are covered.
-            self.root.geometry(
-                f"{self.screen_w}x{self.screen_h}+0+0"
-            )
-        else:
-            self.root.geometry(
-                f"{self.work_w}x{self.work_h}+{self.work_x}+{self.work_y}"
-            )
-
         self.canvas = tk.Canvas(
             self.root,
             bg="black",
@@ -84,91 +74,112 @@ class ZoneOverlay:
             cursor="none",
         )
         self.canvas.pack(fill="both", expand=True)
-        self._draw()
+        # key → (rect_id, text_id, (x, y, w, h) canvas rect, zone index).
+        # key is (monitor_name, zone_idx); monitor_name is None single-monitor.
+        self._items: Dict[Tuple[Optional[str], int], tuple] = {}
+        self._dirty = True
+        self._apply_window_geometry()
+        self._rebuild()
+
+    def _apply_window_geometry(self):
+        if self._multi:
+            # Span the full virtual screen so all monitors are covered.
+            self.root.geometry(f"{self.screen_w}x{self.screen_h}+0+0")
+        else:
+            self.root.geometry(
+                f"{self.work_w}x{self.work_h}+{self.work_x}+{self.work_y}"
+            )
 
     # ------------------------------------------------------------------ drawing
+    #
+    # Canvas items are created once per layout / geometry change (_rebuild)
+    # and a highlight change only restyles the previously and newly active
+    # zone (_restyle) plus the margin strip — not delete-all-and-redraw on
+    # every zone the pointer crosses.
 
-    def _draw(self):
-        self.canvas.delete("all")
+    def _zones_for_monitor(self, mon: MonitorInfo) -> List[Zone]:
+        """Zones drawn on ``mon``: its assigned layout, else the active one.
+
+        Mirrors ZoneDaemon._layout_for_monitor and the editor.  (This used to
+        draw nothing for a monitor with no explicit assignment while the
+        daemon still snapped to the active layout's zones there.)
+        """
+        name = self._monitor_layouts.get(mon.name)
+        if name and name in self._layouts:
+            return self._layouts[name].zones
+        return self.zones
+
+    def _groups(self):
+        """Yield (monitor_name, zones, ox, oy, ow, oh) — one per drawn area.
+
+        Origins are canvas coordinates: the single-monitor overlay window sits
+        at the work-area origin, the multi-monitor one at the virtual root.
+        """
         if self._multi:
-            self._draw_multi()
+            for mon in self._monitors:
+                yield mon.name, self._zones_for_monitor(mon), mon.x, mon.y, mon.w, mon.h
         else:
-            self._draw_single()
+            yield None, self.zones, 0, 0, self.work_w, self.work_h
 
-    def _draw_single(self):
-        # Largest zones first so smaller, overlapping zones are drawn on top.
-        for i, zone in sorted(enumerate(self.zones), key=lambda iz: -iz[1].area()):
-            x, y, w, h = zone.pixel_rect(self.work_w, self.work_h)
-            is_active = (self.active_zone == i)
-            fill   = ACTIVE_COLOR if is_active else ZONE_COLORS[i % len(ZONE_COLORS)]
-            border = BORDER + 2 if is_active else BORDER
-            self.canvas.create_rectangle(
-                x + border, y + border,
-                x + w - border, y + h - border,
-                fill=fill, outline="white", width=border,
-            )
-            label = zone.name or str(i + 1)
-            lfx, lfy = label_anchor(zone, self.zones)
-            self.canvas.create_text(
-                int(lfx * self.work_w), int(lfy * self.work_h),
-                text=label,
-                fill="black" if is_active else "white",
-                font=LABEL_FONT,
-            )
-        if isinstance(self.active_zone, tuple):
-            self._draw_margin_strip_single(*self.active_zone)
+    def _active_key(self):
+        if isinstance(self.active_zone, int):
+            return (self._active_monitor if self._multi else None, self.active_zone)
+        return None
 
-    def _draw_multi(self):
-        for mon in self._monitors:
-            layout_name = self._monitor_layouts.get(mon.name)
-            if layout_name and layout_name in self._layouts:
-                layout = self._layouts[layout_name]
-            else:
-                # No layout assigned — draw nothing for this monitor.
-                continue
-            zones = layout.zones
+    def _rebuild(self):
+        self.canvas.delete("all")
+        self._items = {}
+        active = self._active_key()
+        for mon_name, zones, ox, oy, ow, oh in self._groups():
             # Largest zones first so smaller, overlapping zones are drawn on top.
             for i, zone in sorted(enumerate(zones), key=lambda iz: -iz[1].area()):
-                # Canvas coords = monitor origin + zone fraction * monitor size
-                cx = mon.x + int(zone.x * mon.w)
-                cy = mon.y + int(zone.y * mon.h)
-                cw = int(zone.w * mon.w)
-                ch = int(zone.h * mon.h)
-                is_active = (
-                    self._active_monitor == mon.name
-                    and self.active_zone == i
-                )
-                fill   = ACTIVE_COLOR if is_active else ZONE_COLORS[i % len(ZONE_COLORS)]
-                border = BORDER + 2 if is_active else BORDER
-                self.canvas.create_rectangle(
-                    cx + border, cy + border,
-                    cx + cw - border, cy + ch - border,
-                    fill=fill, outline="white", width=border,
-                )
-                label = zone.name or str(i + 1)
+                rect = (ox + int(zone.x * ow), oy + int(zone.y * oh),
+                        int(zone.w * ow), int(zone.h * oh))
                 lfx, lfy = label_anchor(zone, zones)
-                self.canvas.create_text(
-                    mon.x + int(lfx * mon.w), mon.y + int(lfy * mon.h),
-                    text=label,
-                    fill="black" if is_active else "white",
-                    font=LABEL_FONT,
+                rect_id = self.canvas.create_rectangle(0, 0, 0, 0, outline="white")
+                text_id = self.canvas.create_text(
+                    ox + int(lfx * ow), oy + int(lfy * oh),
+                    text=zone.name or str(i + 1), font=LABEL_FONT,
                 )
-        # Margin strip for multi-monitor
-        if isinstance(self.active_zone, tuple) and self._active_monitor:
-            layout_name = self._monitor_layouts.get(self._active_monitor)
-            if layout_name and layout_name in self._layouts:
-                mon = next((m for m in self._monitors
-                            if m.name == self._active_monitor), None)
-                if mon:
-                    self._draw_margin_strip_multi(
-                        *self.active_zone,
-                        self._layouts[layout_name].zones,
-                        mon,
-                    )
+                key = (mon_name, i)
+                self._items[key] = (rect_id, text_id, rect, i)
+                self._restyle(key, key == active)
+        self._draw_strip()
+        self._dirty = False
 
-    def _draw_margin_strip_single(self, i: int, j: int) -> None:
-        """Draw the 20-px merge strip centred on the boundary between zones i and j."""
-        a, b = self.zones[i], self.zones[j]
+    def _restyle(self, key, is_active: bool):
+        item = self._items.get(key)
+        if item is None:
+            return
+        rect_id, text_id, (x, y, w, h), i = item
+        border = BORDER + 2 if is_active else BORDER
+        self.canvas.coords(rect_id, x + border, y + border,
+                           x + w - border, y + h - border)
+        self.canvas.itemconfigure(
+            rect_id, width=border,
+            fill=ACTIVE_COLOR if is_active else ZONE_COLORS[i % len(ZONE_COLORS)])
+        self.canvas.itemconfigure(text_id, fill="black" if is_active else "white")
+
+    def _draw_strip(self):
+        """(Re)draw the margin strip for a highlighted zone pair, if any."""
+        self.canvas.delete("strip")
+        if not isinstance(self.active_zone, tuple):
+            return
+        i, j = self.active_zone
+        if self._multi:
+            mon = next((m for m in self._monitors
+                        if m.name == self._active_monitor), None)
+            if mon is None:
+                return
+            zones, box = self._zones_for_monitor(mon), (mon.x, mon.y, mon.w, mon.h)
+        else:
+            zones, box = self.zones, (0, 0, self.work_w, self.work_h)
+        if i < len(zones) and j < len(zones):
+            self._draw_margin_strip(zones[i], zones[j], *box)
+
+    def _draw_margin_strip(self, a: Zone, b: Zone,
+                           ox: int, oy: int, ow: int, oh: int) -> None:
+        """Draw the 20-px merge strip centred on the boundary between a and b."""
         tol = 0.002
         M   = 10
         for za, zb in ((a, b), (b, a)):
@@ -176,11 +187,11 @@ class ZoneOverlay:
                 vy0 = max(za.y, zb.y)
                 vy1 = min(za.y + za.h, zb.y + zb.h)
                 if vy0 < vy1:
-                    bx  = int(((za.x + za.w + zb.x) / 2) * self.work_w)
-                    py0 = int(vy0 * self.work_h) + BORDER
-                    py1 = int(vy1 * self.work_h) - BORDER
+                    bx  = ox + int(((za.x + za.w + zb.x) / 2) * ow)
+                    py0 = oy + int(vy0 * oh) + BORDER
+                    py1 = oy + int(vy1 * oh) - BORDER
                     self.canvas.create_rectangle(
-                        bx - M, py0, bx + M, py1,
+                        bx - M, py0, bx + M, py1, tags="strip",
                         fill=ACTIVE_COLOR, outline="white", width=BORDER,
                     )
                     return
@@ -188,50 +199,20 @@ class ZoneOverlay:
                 hx0 = max(za.x, zb.x)
                 hx1 = min(za.x + za.w, zb.x + zb.w)
                 if hx0 < hx1:
-                    by  = int(((za.y + za.h + zb.y) / 2) * self.work_h)
-                    px0 = int(hx0 * self.work_w) + BORDER
-                    px1 = int(hx1 * self.work_w) - BORDER
+                    by  = oy + int(((za.y + za.h + zb.y) / 2) * oh)
+                    px0 = ox + int(hx0 * ow) + BORDER
+                    px1 = ox + int(hx1 * ow) - BORDER
                     self.canvas.create_rectangle(
-                        px0, by - M, px1, by + M,
+                        px0, by - M, px1, by + M, tags="strip",
                         fill=ACTIVE_COLOR, outline="white", width=BORDER,
                     )
                     return
 
-    def _draw_margin_strip_multi(
-        self,
-        i: int,
-        j: int,
-        zones: List[Zone],
-        mon: MonitorInfo,
-    ) -> None:
-        a, b = zones[i], zones[j]
-        tol = 0.002
-        M   = 10
-        for za, zb in ((a, b), (b, a)):
-            if abs((za.x + za.w) - zb.x) < tol:
-                vy0 = max(za.y, zb.y)
-                vy1 = min(za.y + za.h, zb.y + zb.h)
-                if vy0 < vy1:
-                    bx  = mon.x + int(((za.x + za.w + zb.x) / 2) * mon.w)
-                    py0 = mon.y + int(vy0 * mon.h) + BORDER
-                    py1 = mon.y + int(vy1 * mon.h) - BORDER
-                    self.canvas.create_rectangle(
-                        bx - M, py0, bx + M, py1,
-                        fill=ACTIVE_COLOR, outline="white", width=BORDER,
-                    )
-                    return
-            if abs((za.y + za.h) - zb.y) < tol:
-                hx0 = max(za.x, zb.x)
-                hx1 = min(za.x + za.w, zb.x + zb.w)
-                if hx0 < hx1:
-                    by  = mon.y + int(((za.y + za.h + zb.y) / 2) * mon.h)
-                    px0 = mon.x + int(hx0 * mon.w) + BORDER
-                    px1 = mon.x + int(hx1 * mon.w) - BORDER
-                    self.canvas.create_rectangle(
-                        px0, by - M, px1, by + M,
-                        fill=ACTIVE_COLOR, outline="white", width=BORDER,
-                    )
-                    return
+    def _invalidate(self):
+        """Mark items stale; rebuild now if visible, else lazily on show()."""
+        self._dirty = True
+        if self._visible:
+            self._rebuild()
 
     # ------------------------------------------------------------------ public API
 
@@ -243,33 +224,40 @@ class ZoneOverlay:
         work_y: int = 0,
         work_w: int = 0,
         work_h: int = 0,
+        monitors: Optional[List[MonitorInfo]] = None,
     ):
-        """Reposition/resize the overlay window after a screen geometry change.
+        """Adopt new screen / work-area / monitor geometry (no-op if unchanged).
 
-        Called before show() so a stale startup snapshot or a resolution change
-        never leaves the overlay at the wrong size.
+        The daemon sends this only when something changed (resolution change,
+        panel resize, monitor hotplug).
         """
-        self.screen_w = screen_w
-        self.screen_h = screen_h
-        self.work_x   = work_x
-        self.work_y   = work_y
-        self.work_w   = work_w if work_w > 0 else screen_w
-        self.work_h   = work_h if work_h > 0 else screen_h
-        if self._multi:
-            self.root.geometry(f"{self.screen_w}x{self.screen_h}+0+0")
-        else:
-            self.root.geometry(
-                f"{self.work_w}x{self.work_h}+{self.work_x}+{self.work_y}"
-            )
+        work_w = work_w if work_w > 0 else screen_w
+        work_h = work_h if work_h > 0 else screen_h
+        new = (screen_w, screen_h, work_x, work_y, work_w, work_h)
+        old = (self.screen_w, self.screen_h, self.work_x, self.work_y,
+               self.work_w, self.work_h)
+        mon_changed = monitors is not None and list(monitors) != self._monitors
+        if new == old and not mon_changed:
+            return
+        (self.screen_w, self.screen_h, self.work_x, self.work_y,
+         self.work_w, self.work_h) = new
+        if mon_changed:
+            self._monitors = list(monitors)
+            self._multi = len(self._monitors) > 1
+            self.active_zone = None
+            self._active_monitor = None
+        self._apply_window_geometry()
+        self._invalidate()
 
     def show(self):
         if not self._visible:
+            if self._dirty:
+                self._rebuild()      # items are ready before the window maps
             self._visible = True
             self.root.deiconify()
             self.root.update_idletasks()
             self.root.attributes("-alpha", self._opacity)
             self.root.lift()
-            self._draw()
 
     def hide(self):
         if self._visible:
@@ -281,19 +269,29 @@ class ZoneOverlay:
         zone_idx: Optional[Union[int, Tuple[int, int]]],
         monitor_name: Optional[str] = None,
     ):
-        if zone_idx != self.active_zone or monitor_name != self._active_monitor:
-            self.active_zone      = zone_idx
-            self._active_monitor  = monitor_name
-            if self._visible:
-                self._draw()
+        """Restyle only what changed.  Works while hidden, so the daemon can
+        send the highlight before "show" and the overlay maps already correct."""
+        if zone_idx == self.active_zone and monitor_name == self._active_monitor:
+            return
+        old_key = self._active_key()
+        old_strip = isinstance(self.active_zone, tuple)
+        self.active_zone      = zone_idx
+        self._active_monitor  = monitor_name
+        if self._dirty:
+            return                    # _rebuild will apply the new state
+        new_key = self._active_key()
+        if old_key != new_key:
+            self._restyle(old_key, False)
+            self._restyle(new_key, True)
+        if old_strip or isinstance(zone_idx, tuple):
+            self._draw_strip()
 
     def update_zones(self, zones: List[Zone]):
         """Single-monitor path: replace zones directly."""
         self.zones = zones
         self.active_zone     = None
         self._active_monitor = None
-        if self._visible:
-            self._draw()
+        self._invalidate()
 
     def update_monitor_config(
         self,
@@ -302,14 +300,14 @@ class ZoneOverlay:
         layouts: Dict[str, "Layout"],
     ):
         """Multi-monitor path: update monitor/layout mapping and redraw."""
-        self._monitors        = monitors
+        self._monitors        = list(monitors or [])
         self._monitor_layouts = monitor_layouts
         self._layouts         = layouts
-        self._multi           = bool(monitors and len(monitors) > 1)
+        self._multi           = len(self._monitors) > 1
         self.active_zone      = None
         self._active_monitor  = None
-        if self._visible:
-            self._draw()
+        self._apply_window_geometry()
+        self._invalidate()
 
     def set_opacity(self, opacity: float):
         self._opacity = max(0.1, min(0.9, opacity))

@@ -17,34 +17,51 @@ class MonitorInfo:
     h: int
 
 
-def get_monitors() -> List[MonitorInfo]:
+def get_monitors(dpy=None, screen_size: Optional[Tuple[int, int]] = None,
+                 name_cache: Optional[Dict[int, str]] = None) -> List[MonitorInfo]:
     """Return connected monitors via RandR, sorted left→right then top→bottom.
 
     Falls back to a single pseudo-monitor covering the full screen when RandR
     is unavailable or returns nothing.
+
+    ``dpy``: reuse an open Display (the daemon re-reads monitors on every
+    overlay activation, so it must not open a connection each time); when
+    omitted a temporary connection is opened and closed.  ``screen_size``
+    overrides the fallback's size (the connection-setup value goes stale
+    after a resolution change).  ``name_cache`` maps output-name atoms to
+    names so repeated calls cost one round trip, not one per monitor.
     """
-    import Xlib.display
-    dpy = Xlib.display.Display()
-    screen = dpy.screen()
-    fallback = [MonitorInfo("screen", 0, 0,
-                            screen.width_in_pixels, screen.height_in_pixels)]
+    own = dpy is None
+    if own:
+        import Xlib.display
+        dpy = Xlib.display.Display()
     try:
-        from Xlib.ext import randr
-        result = randr.get_monitors(screen.root, True)
-        monitors: List[MonitorInfo] = []
-        for m in result.monitors:
-            try:
-                name = dpy.get_atom_name(m.name)
-            except Exception:
-                name = f"monitor-{len(monitors)}"
-            monitors.append(MonitorInfo(
-                name, m.x, m.y, m.width_in_pixels, m.height_in_pixels))
-        dpy.close()
-        if monitors:
-            return sorted(monitors, key=lambda mo: (mo.y, mo.x))
-    except Exception:
-        dpy.close()
-    return fallback
+        screen = dpy.screen()
+        sw, sh = screen_size or (screen.width_in_pixels, screen.height_in_pixels)
+        fallback = [MonitorInfo("screen", 0, 0, sw, sh)]
+        try:
+            from Xlib.ext import randr
+            result = randr.get_monitors(screen.root, True)
+            monitors: List[MonitorInfo] = []
+            for m in result.monitors:
+                name = name_cache.get(m.name) if name_cache is not None else None
+                if name is None:
+                    try:
+                        name = dpy.get_atom_name(m.name)
+                        if name_cache is not None:
+                            name_cache[m.name] = name
+                    except Exception:
+                        name = f"monitor-{len(monitors)}"
+                monitors.append(MonitorInfo(
+                    name, m.x, m.y, m.width_in_pixels, m.height_in_pixels))
+            if monitors:
+                return sorted(monitors, key=lambda mo: (mo.y, mo.x))
+        except Exception:
+            pass
+        return fallback
+    finally:
+        if own:
+            dpy.close()
 
 CONFIG_DIR = os.path.expanduser("~/.config/linuxzones")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")

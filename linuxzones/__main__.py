@@ -142,6 +142,26 @@ def _install_signal_wakeup(tk_root) -> None:
     tk_root.tk.createfilehandler(r, tk.READABLE, _drain)
 
 
+def _daemon_thread_main(run, ui_queue) -> None:
+    """Body of the RECORD thread: run the daemon, and quit the app when it ends.
+
+    ``ZoneDaemon.run`` only returns (or raises) when input monitoring is over:
+    the RECORD connection closed, or RECORD is unavailable.  Without this the
+    thread died silently while the process lived on holding the
+    single-instance lock, so launching LinuxZones again just signalled a
+    useless instance to open its editor.  Quitting also restores the
+    Super+Arrow WM shortcuts (``_quit``), which needs no X connection.
+    """
+    try:
+        run()
+    except Exception:
+        import traceback
+        traceback.print_exc()
+    finally:
+        print("[linuxzones] input monitoring stopped; exiting", flush=True)
+        ui_queue.put(("quit",))
+
+
 # ------------------------------------------------------------------ app
 
 class LinuxZonesApp:
@@ -173,7 +193,9 @@ class LinuxZonesApp:
         self.monitors = _get_monitors()
         self.screen_w, self.screen_h = _get_screen_size()
         self.work_x, self.work_y, self.work_w, self.work_h = _get_work_area()
-        self.ui_queue: queue.Queue = queue.Queue()
+        from .uiqueue import WakeQueue
+        self.ui_queue = WakeQueue()
+        self._pumping = False
 
         # Hidden root Tk — owns the event loop; never shown to the user.
         # className="linuxzones" sets WM_CLASS so the compositor / system monitor
@@ -210,7 +232,8 @@ class LinuxZonesApp:
             kbd_move_saved=self.kbd_move_saved,
         )
         threading.Thread(
-            target=self.daemon.run, daemon=True, name="linuxzones-record"
+            target=_daemon_thread_main, args=(self.daemon.run, self.ui_queue),
+            daemon=True, name="linuxzones-record",
         ).start()
 
         # If Super+Arrow move is enabled, clear the conflicting WM shortcut now
@@ -262,45 +285,59 @@ class LinuxZonesApp:
 
     # ------------------------------------------------------------------ pump
 
-    def _pump(self):
-        """Drain the daemon→UI queue; reschedule every 16 ms via Tk's after()."""
+    def _pump(self, *_args):
+        """Drain the daemon→UI queue.  Runs when the queue's pipe is readable.
+
+        Event-driven (``WakeQueue`` + ``createfilehandler``): no polling, no
+        idle wakeups, no polling delay before the overlay reacts.
+
+        Re-entrancy: opening the editor runs a nested ``wait_window`` inside
+        this method, during which Tk can call it again.  The nested call only
+        clears the wakeup bytes (or the fd would stay readable and spin) and
+        leaves the messages queued; the outer loop processes them once the
+        editor closes — the same ordering as the old ``after``-based pump.
+        """
+        self.ui_queue.clear_wakeups()
+        if self._pumping:
+            return
+        self._pumping = True
         try:
             while True:
-                msg = self.ui_queue.get_nowait()
-                kind = msg[0]
-                if kind == "show":
-                    # Re-read geometry each time so a stale startup snapshot
-                    # or a resolution change doesn't leave the overlay at the
-                    # wrong size.  The daemon already re-reads work area at
-                    # snap time; we mirror that here for the visual overlay.
-                    self.screen_w, self.screen_h = _get_screen_size()
-                    self.work_x, self.work_y, self.work_w, self.work_h = (
-                        _get_work_area()
-                    )
-                    self.overlay.update_screen_geometry(
-                        self.screen_w, self.screen_h,
-                        self.work_x, self.work_y, self.work_w, self.work_h,
-                    )
-                    self.overlay.show()
-                elif kind == "hide":
-                    self.overlay.hide()
-                elif kind == "highlight":
-                    mon_name = msg[2] if len(msg) > 2 else None
-                    self.overlay.highlight(msg[1], monitor_name=mon_name)
-                elif kind == "update_layout":
-                    self.overlay.update_zones(msg[1].zones)
-                elif kind == "open_editor":
-                    self._open_editor()
-                elif kind == "quit":
-                    self._quit()
+                try:
+                    msg = self.ui_queue.get_nowait()
+                except queue.Empty:
                     return
-        except queue.Empty:
-            pass
-        # Poll at 16 ms while a drag is in progress (user may press B3/Shift
-        # at any moment and we need the overlay to appear promptly).
-        # Back off to 100 ms at idle to reduce CPU on slower hardware / VMs.
-        interval = 16 if self.daemon.is_dragging else 100
-        self.root.after(interval, self._pump)
+                if self._dispatch(msg) == "quit":
+                    return
+        finally:
+            self._pumping = False
+
+    def _dispatch(self, msg):
+        kind = msg[0]
+        if kind == "geometry":
+            # Sent by the daemon (before "show"/on a keyboard move) only when
+            # screen size, work area or monitors changed — the overlay no
+            # longer opens its own X connections to re-check on every show.
+            _, sw, sh, work, monitors = msg
+            self.screen_w, self.screen_h = sw, sh
+            self.work_x, self.work_y, self.work_w, self.work_h = work
+            self.monitors = monitors
+            self.overlay.update_screen_geometry(sw, sh, *work, monitors=monitors)
+        elif kind == "show":
+            self.overlay.show()
+        elif kind == "hide":
+            self.overlay.hide()
+        elif kind == "highlight":
+            mon_name = msg[2] if len(msg) > 2 else None
+            self.overlay.highlight(msg[1], monitor_name=mon_name)
+        elif kind == "update_layout":
+            self.overlay.update_zones(msg[1].zones)
+        elif kind == "open_editor":
+            self._open_editor()
+        elif kind == "quit":
+            self._quit()
+            return "quit"
+        return None
 
     # ------------------------------------------------------------------ editor
 
@@ -366,7 +403,9 @@ class LinuxZonesApp:
     # ------------------------------------------------------------------ run
 
     def run(self):
-        self.root.after(16, self._pump)
+        self.root.tk.createfilehandler(self.ui_queue.fileno(), tk.READABLE,
+                                       self._pump)
+        self._pump()   # anything queued before the handler existed
         try:
             self.root.mainloop()
         except KeyboardInterrupt:
@@ -380,21 +419,16 @@ def _pid_is_linuxzones(pid: int) -> bool:
 
     Guards the SIGUSR1 delivery in cmd_run(): after a crash the OS may have
     recycled the PID stored in linuxzones.pid for an unrelated process, and
-    SIGUSR1's default action would terminate it.  We check the comm name
-    (set via prctl) first and fall back to the full cmdline.
+    SIGUSR1's default action would terminate it.  Only the comm name is
+    trusted: every instance sets it to "linuxzones" via prctl before taking
+    the lock.  (A cmdline substring match also accepted unrelated processes
+    such as ``vim linuxzones.pid``, which SIGUSR1 would have killed.)
     """
     if pid <= 0:
         return False
     try:
         with open(f"/proc/{pid}/comm") as f:
-            if f.read().strip() == "linuxzones":
-                return True
-    except OSError:
-        pass
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            cmdline = f.read().replace(b"\x00", b" ").decode("utf-8", "replace")
-        return "linuxzones" in cmdline
+            return f.read().strip() == "linuxzones"
     except OSError:
         return False
 
