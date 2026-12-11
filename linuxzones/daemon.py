@@ -38,6 +38,8 @@ SNAP_DELAY     = 0.10  # seconds to wait after faking button-1 release
 P_RESIZE_INC   = 1 << 6  # WM_NORMAL_HINTS flag bit advertising resize increments
 SNAP_RETRIES   = 4     # max resize attempts when a window won't fill its zone
 SNAP_RETRY_GAP = 0.06  # seconds between a resize and reading back its geometry
+SNAP_POLL      = 0.01  # s: geometry poll interval on the fast (no-increment) path
+UNMAX_SETTLE   = 0.04  # s: let the WM process an un-maximize before resizing
 GEOM_TOL       = 2     # px: treat a client this much under target as "filled"
 # In-app drags (e.g. tearing a tab off Firefox) move no window; the window to
 # snap is created by the app only when the drop happens.  See _snap().
@@ -389,31 +391,69 @@ class ZoneDaemon:
 
         Clearing the PResizeInc flag makes the WM honour our exact pixel size.
         The hints are intentionally not restored afterwards — see ``_snap``.
-        Returns True if increments were present and cleared, else False.
+
+        Only the flag is cleared; the original width_inc/height_inc values are
+        written back unchanged.  Per ICCCM the WM ignores them while the flag is
+        off, and keeping them marks the window as one whose toolkit uses
+        increments, which ordinary windows never look like.
+
+        Returns True when the window is an *increment window*: width_inc or
+        height_inc > 1, flag set or not, so a terminal cleared on an earlier
+        snap still counts.  Such windows (VTE terminals) may re-assert their
+        hints asynchronously, so the caller gives them the full SNAP_RETRY_GAP
+        settle rather than the early-exit poll.  A live test showed an
+        already-cleared gnome-terminal reading "filled" ~10 ms after the
+        resize and then shrinking back by a cell.  A 1-px increment (Tk sets
+        PResizeInc with inc=1) rounds nothing and does not count.  Unreadable
+        hints → True (conservative: the slower, verified path).
         """
         try:
             hints = win.get_wm_normal_hints()
         except Exception:
+            return True
+        if not hints:
             return False
-        if not hints or not (hints.flags & P_RESIZE_INC):
-            return False
+        inc_w = getattr(hints, "width_inc", 0) or 0
+        inc_h = getattr(hints, "height_inc", 0) or 0
+        uses_increments = inc_w > 1 or inc_h > 1
+        if not (hints.flags & P_RESIZE_INC):
+            return uses_increments
         try:
             win.set_wm_normal_hints(
                 flags=hints.flags & ~P_RESIZE_INC,
                 min_width=hints.min_width, min_height=hints.min_height,
                 max_width=hints.max_width, max_height=hints.max_height,
-                width_inc=1, height_inc=1,
+                width_inc=inc_w, height_inc=inc_h,
                 min_aspect=hints.min_aspect, max_aspect=hints.max_aspect,
                 base_width=hints.base_width, base_height=hints.base_height,
                 win_gravity=hints.win_gravity,
             )
             self.ctrl_dpy.sync()
-            return True
         except Exception:
-            return False
+            pass
+        return uses_increments
 
-    def _unmaximize(self, win) -> None:
-        """Remove maximised state — maximised windows ignore move/resize requests."""
+    def _is_maximized(self, win) -> Optional[bool]:
+        """True/False from _NET_WM_STATE, or None when it can't be read."""
+        try:
+            prop = win.get_full_property(self._a_net_wm_state, Xlib.Xatom.ATOM)
+        except Exception:
+            return None
+        if prop is None:
+            return False                 # property absent → not maximised
+        states = set(int(a) for a in prop.value)
+        return self._a_max_h in states or self._a_max_v in states
+
+    def _unmaximize(self, win) -> bool:
+        """Remove maximised state — maximised windows ignore move/resize requests.
+
+        Skipped (no message, no settle sleep) when _NET_WM_STATE says the
+        window is not maximised — the common case, saving UNMAX_SETTLE on
+        nearly every snap.  If the state can't be read, un-maximise anyway.
+        Returns True when the un-maximise was sent.
+        """
+        if self._is_maximized(win) is False:
+            return False
         try:
             ev = xevent.ClientMessage(
                 window=win,
@@ -425,9 +465,10 @@ class ZoneDaemon:
                 event_mask=X.SubstructureNotifyMask | X.SubstructureRedirectMask,
             )
             self.ctrl_dpy.sync()
-            time.sleep(0.04)
+            time.sleep(UNMAX_SETTLE)
         except Exception:
             pass
+        return True
 
     # ------------------------------------------------------------------ snapping
 
@@ -618,7 +659,7 @@ class ZoneDaemon:
         print(f"[linuxzones] snapping 0x{win_id:x} → ({zx},{zy} {zw}×{zh})")
 
         # Remove maximised state — maximised windows ignore move/resize requests.
-        self._unmaximize(win)
+        was_maximized = self._unmaximize(win)
 
         # Target CLIENT size (outer zone minus WM decorations).  wmctrl and the
         # EWMH/configure fallbacks all drive the client to this size.
@@ -641,18 +682,25 @@ class ZoneDaemon:
         # the window filled; the terminal re-applies its own increments the next
         # time the user resizes it manually, so cell-snapping returns naturally.
         #
-        # Normal windows have no increments, fill exactly on the first pass, and
-        # break immediately (one geometry read-back, ~one SNAP_RETRY_GAP of added
-        # latency).  Terminals converge in 2-3 passes.
+        # Normal windows have no increments and fill exactly on the first pass;
+        # their geometry is polled every SNAP_POLL and the loop exits as soon as
+        # it fills (typically within a frame or two).  Terminals converge in
+        # 2-3 passes.
+        #
+        # The early exit is withheld — the full SNAP_RETRY_GAP is waited before
+        # judging — for increment windows (increment > 1 px, whether or not an
+        # earlier snap cleared the flag) and for a just-un-maximised window: that is exactly when the toolkit may re-assert its
+        # hints asynchronously and shrink the window back after a brief "filled"
+        # reading, and the full gap is what was verified to catch that race.
+        settle_fully = was_maximized
         for attempt in range(SNAP_RETRIES):
-            self._suppress_resize_increments(win)
+            if self._suppress_resize_increments(win):
+                settle_fully = True
             method = self._apply_geometry(win, win_id, zx, zy, fl, ft, cw, ch)
             if method is None:
                 break  # every resize path failed; nothing more to try
-            time.sleep(SNAP_RETRY_GAP)
-            try:
-                g = win.get_geometry()
-            except Exception:
+            g = self._await_fill(win, cw, ch, settle_fully)
+            if g is None:
                 break
             if g.width >= cw - GEOM_TOL and g.height >= ch - GEOM_TOL:
                 print(f"[linuxzones] snapped via {method} ✓ "
@@ -661,6 +709,33 @@ class ZoneDaemon:
             print(f"[linuxzones] via {method}: window came up "
                   f"{cw - g.width}×{ch - g.height}px short of zone "
                   f"(attempt {attempt + 1}/{SNAP_RETRIES}), retrying")
+
+    def _await_fill(self, win, cw: int, ch: int, settle_fully: bool):
+        """Wait up to SNAP_RETRY_GAP for ``win`` to reach ``cw``×``ch``.
+
+        Returns the last geometry read (or None if it can't be read).  With
+        ``settle_fully`` the whole gap is slept before a single read — the
+        verified behaviour for windows whose toolkit may re-assert resize
+        increments.  Otherwise the geometry is polled every SNAP_POLL and
+        returned as soon as the window fills, so ordinary windows don't pay
+        the full gap.
+        """
+        if settle_fully:
+            time.sleep(SNAP_RETRY_GAP)
+            try:
+                return win.get_geometry()
+            except Exception:
+                return None
+        deadline = time.monotonic() + SNAP_RETRY_GAP
+        while True:
+            time.sleep(SNAP_POLL)
+            try:
+                g = win.get_geometry()
+            except Exception:
+                return None
+            if (g.width >= cw - GEOM_TOL and g.height >= ch - GEOM_TOL) \
+                    or time.monotonic() >= deadline:
+                return g
 
     def _apply_geometry(self, win, win_id, zx, zy, fl, ft, cw, ch) -> Optional[str]:
         """Drive one window to client size ``cw``×``ch`` at outer origin (zx, zy).
