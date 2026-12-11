@@ -75,9 +75,27 @@ findings, each of which broke a simpler version:
 
 The resize chain (wmctrl → EWMH → configure) lives in `_apply_geometry()`,
 one attempt per call, returning the method name (the loop logs success).
-Non-terminal windows have no increments: they fill on the first pass and
-break immediately (one geometry read-back, ~one `SNAP_RETRY_GAP` of added
-latency).
+
+Latency (measured live: ordinary window ~102 → ~12 ms, terminal ~163 →
+~123 ms per `_apply_zone`):
+- `_unmaximize()` reads `_NET_WM_STATE` first and skips the message and the
+  `UNMAX_SETTLE` sleep unless the window is maximised (unreadable → old
+  behaviour).
+- `_await_fill()` polls the geometry every `SNAP_POLL` and exits as soon as
+  the window fills — **only** for non-increment windows. *Increment windows*
+  (`width_inc`/`height_inc` > 1) and just-un-maximised windows keep the full
+  `SNAP_RETRY_GAP` sleep per pass (sticky for the whole loop). The early exit
+  broke terminals in a live test: an already-cleared gnome-terminal read
+  "filled" after ~10 ms, then VTE re-asserted its increments and shrank it by
+  a cell. To keep terminals recognisable after the first snap,
+  `_suppress_resize_increments()` clears only the `PResizeInc` flag and
+  writes the original increment *values* back unchanged (the WM ignores them
+  while the flag is off, per ICCCM); Tk sets the flag with inc=1, which
+  rounds nothing and correctly gets the fast path. Don't "simplify" this to
+  writing inc=1 — that makes cleared terminals indistinguishable from plain
+  windows.
+- `SNAP_DELAY` (after the fake B1 release, in `_snap()`) stays a fixed sleep:
+  it waits for the WM to drop its drag grab, which a client can't observe.
 
 The geometry engine (un-maximize + increment retry loop + `_apply_geometry`)
 lives in `_apply_zone()`. `_snap()` is the drag-release path: it first fakes a
@@ -175,3 +193,20 @@ to `active_layout`. `kbd_move` (bool) enables Super+Arrow zone navigation;
 `kbd_move_saved_bindings` is the auto-managed snapshot of the WM shortcut(s)
 cleared to free `Super+Arrow`, kept so they survive a crash and can be
 restored.
+
+`load_config()` parses each section, layout and zone independently: a
+malformed entry drops only itself, never the whole file (a full fallback to
+defaults would be persisted by the next editor save, destroying the user's
+layouts and the saved shortcut snapshot). Zones ignore unknown keys.
+
+**Shutdown signals.** SIGTERM/SIGHUP (`pkill`, the `.deb` prerm, logout) run
+`_make_term_handler`: restore the Super+Arrow bindings, then reset to
+`SIG_DFL` and re-raise, so the process still dies of the signal exactly as
+before (`atexit` alone never runs on SIGTERM). `_install_signal_wakeup` hooks
+`signal.set_wakeup_fd` to a Tk file handler so Python handlers run promptly
+even while the editor's nested `wait_window()` blocks the queue pump.
+
+**`.deb` launcher does `cd /` before `python3 -m`.** `-m` puts the CWD first
+on `sys.path`, so a `json.py` in the user's current directory would be
+imported (`tests/test_deb_launcher.py`). `python3 -P` would also work but
+needs 3.11; the package supports 3.10.
