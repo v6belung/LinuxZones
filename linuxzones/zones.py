@@ -140,10 +140,25 @@ class Layout:
 
     @classmethod
     def from_dict(cls, d: dict) -> Layout:
-        return cls(
-            name=d["name"],
-            zones=[Zone(**z) for z in d.get("zones", [])],
-        )
+        """Build a Layout, skipping (not failing on) malformed zone entries.
+
+        A zone entry that is not a dict or lacks a coordinate is dropped;
+        unknown extra keys are ignored.  This keeps one hand-edited zone from
+        taking the whole config down with it (see ``load_config``).  Values are
+        not range-checked here — ``_sanitize_zones`` does that.
+        """
+        zones: List[Zone] = []
+        raw_zones = d.get("zones", [])
+        if isinstance(raw_zones, list):
+            for z in raw_zones:
+                if not isinstance(z, dict):
+                    continue
+                try:
+                    zones.append(Zone(z["x"], z["y"], z["w"], z["h"],
+                                      z.get("name", "")))
+                except KeyError:
+                    continue
+        return cls(name=d["name"], zones=zones)
 
     def zone_at(self, screen_x: int, screen_y: int, screen_w: int, screen_h: int) -> Optional[int]:
         """Return the index of the smallest zone containing the point.
@@ -371,39 +386,77 @@ def load_config() -> ZonesConfig:
     try:
         with open(CONFIG_FILE) as f:
             data = json.load(f)
-        layouts = {}
-        for name, ldict in data.get("layouts", {}).items():
-            layout = Layout.from_dict(ldict)
-            layout.zones = _sanitize_zones(layout.zones)
-            layouts[name] = layout
-        if not layouts:
-            layouts = dict(DEFAULT_LAYOUTS)
-        active = data.get("active_layout", next(iter(layouts)))
-        if active not in layouts:
-            active = next(iter(layouts))
-        opacity = float(data.get("overlay_opacity", 0.5))
-        opacity = max(0.1, min(0.9, opacity))
-
-        # New keys take precedence; fall back to the legacy shift_snap boolean.
-        legacy_shift = bool(data.get("shift_snap", False))
-        modifier_snap = bool(data.get("modifier_snap", legacy_shift))
-        modifier_key = _coerce_modifier(data.get("modifier_key", DEFAULT_MODIFIER))
-        raw_ml = data.get("monitor_layouts", {})
-        monitor_layouts: Dict[str, str] = {
-            k: v for k, v in raw_ml.items()
-            if isinstance(k, str) and isinstance(v, str) and v in layouts
-        }
-        kbd_move = bool(data.get("kbd_move", False))
-        raw_saved = data.get("kbd_move_saved_bindings", {})
-        saved_bindings: Dict[str, list] = {
-            k: list(v) for k, v in raw_saved.items()
-            if isinstance(k, str) and isinstance(v, list)
-        }
-        return ZonesConfig(layouts, active, opacity, modifier_snap, modifier_key,
-                           monitor_layouts, kbd_move, saved_bindings)
+        if not isinstance(data, dict):
+            raise ValueError("top level is not a JSON object")
     except Exception as e:
         print(f"[linuxzones] Config load error: {e}. Using defaults.")
         return ZonesConfig(dict(DEFAULT_LAYOUTS), "ultrawide-8-16-8")
+
+    # Each section is parsed independently: a malformed entry drops only
+    # itself, never the rest of the file.  This matters because the next
+    # editor save rewrites the whole config — a full fallback to defaults
+    # would silently destroy the user's layouts and, worse, the
+    # kbd_move_saved_bindings snapshot of their original WM shortcuts.
+    layouts = _load_layouts(data.get("layouts"))
+    if not layouts:
+        layouts = dict(DEFAULT_LAYOUTS)
+    active = data.get("active_layout")
+    if not isinstance(active, str) or active not in layouts:
+        active = next(iter(layouts))
+    try:
+        opacity = float(data.get("overlay_opacity", 0.5))
+    except (TypeError, ValueError):
+        opacity = 0.5
+    if math.isnan(opacity):
+        opacity = 0.5
+    opacity = max(0.1, min(0.9, opacity))
+
+    # New keys take precedence; fall back to the legacy shift_snap boolean.
+    legacy_shift = bool(data.get("shift_snap", False))
+    modifier_snap = bool(data.get("modifier_snap", legacy_shift))
+    modifier_key = _coerce_modifier(data.get("modifier_key", DEFAULT_MODIFIER))
+    raw_ml = data.get("monitor_layouts")
+    monitor_layouts: Dict[str, str] = {
+        k: v for k, v in raw_ml.items()
+        if isinstance(k, str) and isinstance(v, str) and v in layouts
+    } if isinstance(raw_ml, dict) else {}
+    kbd_move = bool(data.get("kbd_move", False))
+    saved_bindings = _load_saved_bindings(data.get("kbd_move_saved_bindings"))
+    return ZonesConfig(layouts, active, opacity, modifier_snap, modifier_key,
+                       monitor_layouts, kbd_move, saved_bindings)
+
+
+def _load_layouts(raw) -> Dict[str, Layout]:
+    """Parse the ``layouts`` section, skipping any layout that is malformed."""
+    layouts: Dict[str, Layout] = {}
+    if not isinstance(raw, dict):
+        return layouts
+    for name, ldict in raw.items():
+        if not isinstance(name, str) or not isinstance(ldict, dict):
+            continue
+        try:
+            layout = Layout.from_dict({**ldict, "name": ldict.get("name", name)})
+        except Exception as e:
+            print(f"[linuxzones] Config: skipping malformed layout {name!r}: {e}")
+            continue
+        layout.zones = _sanitize_zones(layout.zones)
+        layouts[name] = layout
+    return layouts
+
+
+def _load_saved_bindings(raw) -> Dict[str, list]:
+    """Parse ``kbd_move_saved_bindings``: key → list of accelerator strings.
+
+    Only string items are kept — the values are written back to gsettings
+    verbatim on restore, so anything else would just fail there.
+    """
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        k: [a for a in v if isinstance(a, str)]
+        for k, v in raw.items()
+        if isinstance(k, str) and isinstance(v, list)
+    }
 
 
 def save_config(cfg: ZonesConfig) -> None:
