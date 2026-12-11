@@ -224,3 +224,117 @@ def test_save_writes_legacy_shift_only_for_shift_modifier(tmp_path, monkeypatch)
                              mod_snap=True, mod_key="shift"))
     written = json.loads(cfg_file.read_text())
     assert written["shift_snap"] is True      # old binary still gets Shift snap
+
+
+# --------------------------------------------------------------- per-entry resilience
+#
+# One malformed entry must drop only itself.  A whole-config fallback to
+# defaults is destructive: the next editor save rewrites the file, losing the
+# user's layouts and the kbd_move_saved_bindings snapshot of their original
+# WM shortcuts.
+
+def _write_cfg(tmp_path, monkeypatch, payload):
+    cfg_dir = tmp_path / "linuxzones"
+    cfg_dir.mkdir(exist_ok=True)
+    cfg_file = cfg_dir / "config.json"
+    monkeypatch.setattr(zones, "CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setattr(zones, "CONFIG_FILE", str(cfg_file))
+    cfg_file.write_text(payload if isinstance(payload, str) else json.dumps(payload))
+
+
+def test_zone_with_unknown_key_is_kept_and_extra_key_ignored(tmp_path, monkeypatch):
+    _write_cfg(tmp_path, monkeypatch, {
+        "active_layout": "mine",
+        "layouts": {"mine": {"name": "mine", "zones": [
+            {"x": 0.0, "y": 0.0, "w": 0.5, "h": 1.0, "name": "a", "color": "red"},
+        ]}},
+    })
+    cfg = load_config()
+    assert [z.name for z in cfg.layouts["mine"].zones] == ["a"]
+
+
+def test_malformed_zone_entries_drop_only_themselves(tmp_path, monkeypatch):
+    _write_cfg(tmp_path, monkeypatch, {
+        "active_layout": "mine",
+        "layouts": {"mine": {"name": "mine", "zones": [
+            {"x": 0.0, "y": 0.0, "w": 0.5, "h": 1.0, "name": "ok"},
+            {"x": 0.5, "y": 0.0, "w": 0.5},           # missing h
+            "not-a-dict",
+            None,
+            {"x": "abc", "y": 0.0, "w": 0.5, "h": 1.0},  # non-numeric
+        ]}},
+    })
+    cfg = load_config()
+    assert [z.name for z in cfg.layouts["mine"].zones] == ["ok"]
+    assert cfg.active == "mine"
+
+
+def test_malformed_layout_drops_only_itself(tmp_path, monkeypatch):
+    _write_cfg(tmp_path, monkeypatch, {
+        "active_layout": "good",
+        "layouts": {
+            "good": {"name": "good", "zones": [
+                {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0, "name": "all"}]},
+            "list": ["nope"],
+            "zones-not-list": {"name": "zones-not-list", "zones": 5},
+        },
+    })
+    cfg = load_config()
+    assert "good" in cfg.layouts
+    assert "list" not in cfg.layouts
+    assert cfg.active == "good"
+    # A layout whose zones field is garbage survives with no zones.
+    assert cfg.layouts["zones-not-list"].zones == []
+
+
+def test_layout_missing_name_uses_its_key(tmp_path, monkeypatch):
+    _write_cfg(tmp_path, monkeypatch, {
+        "active_layout": "k",
+        "layouts": {"k": {"zones": [{"x": 0, "y": 0, "w": 1, "h": 1}]}},
+    })
+    cfg = load_config()
+    assert cfg.layouts["k"].name == "k"
+    assert len(cfg.layouts["k"].zones) == 1
+
+
+def test_saved_bindings_survive_broken_layouts(tmp_path, monkeypatch):
+    saved = {"push-tile-left": ["<Super>Left"], "maximize": []}
+    _write_cfg(tmp_path, monkeypatch, {
+        "layouts": "garbage",
+        "monitor_layouts": ["garbage"],
+        "overlay_opacity": "garbage",
+        "active_layout": 42,
+        "kbd_move": True,
+        "kbd_move_saved_bindings": saved,
+    })
+    cfg = load_config()
+    assert cfg.kbd_move_saved_bindings == saved
+    assert cfg.kbd_move is True
+    # Broken sections fall back individually.
+    assert cfg.layouts.keys() == zones.DEFAULT_LAYOUTS.keys()
+    assert cfg.active in cfg.layouts
+    assert cfg.opacity == 0.5
+    assert cfg.monitor_layouts == {}
+
+
+def test_saved_bindings_drop_non_string_items(tmp_path, monkeypatch):
+    _write_cfg(tmp_path, monkeypatch, {
+        "kbd_move_saved_bindings": {
+            "push-tile-left": ["<Super>Left", 7, None],
+            "bad": "not-a-list",
+        },
+    })
+    cfg = load_config()
+    assert cfg.kbd_move_saved_bindings == {"push-tile-left": ["<Super>Left"]}
+
+
+def test_nan_opacity_falls_back_to_default(tmp_path, monkeypatch):
+    _write_cfg(tmp_path, monkeypatch, '{"overlay_opacity": NaN}')
+    assert load_config().opacity == 0.5
+
+
+@pytest.mark.parametrize("payload", ["[1, 2]", "not json", '"str"'])
+def test_unreadable_or_non_object_file_returns_defaults(tmp_path, monkeypatch, payload):
+    _write_cfg(tmp_path, monkeypatch, payload)
+    cfg = load_config()
+    assert cfg.layouts.keys() == zones.DEFAULT_LAYOUTS.keys()
