@@ -89,6 +89,59 @@ def _set_proc_name(name: str) -> None:
         pass
 
 
+def _make_term_handler(on_term):
+    """Signal handler that runs ``on_term`` and then dies of the same signal.
+
+    Python's default SIGTERM/SIGHUP disposition kills the process without
+    running ``atexit``, so the Super+Arrow WM shortcuts cleared for kbd_move
+    were never handed back on ``pkill linuxzones``, the .deb ``prerm``, or
+    logout.  This handler restores them first, then restores the default
+    disposition and re-raises, so termination itself (exit status, no Tk
+    teardown) is exactly what it was before.
+    """
+    def _handler(signum, _frame):
+        try:
+            on_term()
+        except Exception as e:
+            print(f"[linuxzones] cleanup on signal {signum} failed: {e}",
+                  flush=True)
+        finally:
+            # Dying by signal discards unflushed stdio buffers.
+            for stream in (sys.stdout, sys.stderr):
+                try:
+                    stream.flush()
+                except Exception:
+                    pass
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+    return _handler
+
+
+def _install_signal_wakeup(tk_root) -> None:
+    """Make Tk's event loop wake up whenever a signal arrives.
+
+    Python signal handlers only run when the main thread executes bytecode.
+    Inside Tk's C event loop — e.g. while the editor's ``wait_window`` blocks
+    the queue pump — that may not happen until the user next interacts.
+    ``set_wakeup_fd`` writes a byte to a pipe on every signal; registering the
+    read end as a Tk file handler turns that into a Python callback, which
+    lets the pending handler run immediately.  No idle wakeups are added.
+    """
+    r, w = os.pipe()
+    os.set_blocking(r, False)
+    os.set_blocking(w, False)
+    signal.set_wakeup_fd(w, warn_on_full_buffer=False)
+
+    def _drain(fd, _mask):
+        try:
+            while os.read(fd, 512):
+                pass
+        except BlockingIOError:
+            pass
+
+    tk_root.tk.createfilehandler(r, tk.READABLE, _drain)
+
+
 # ------------------------------------------------------------------ app
 
 class LinuxZonesApp:
@@ -182,6 +235,13 @@ class LinuxZonesApp:
         # A second invocation of 'linuxzones' sends this signal so double-clicking
         # the desktop icon while already running opens the editor instead of no-op.
         signal.signal(signal.SIGUSR1, lambda *_: self.ui_queue.put(("open_editor",)))
+
+        # SIGTERM/SIGHUP (pkill, .deb prerm, logout) → hand Super+Arrow back to
+        # the WM before dying; atexit alone never runs on these signals.
+        term = _make_term_handler(self.daemon.restore_kbd_bindings)
+        signal.signal(signal.SIGTERM, term)
+        signal.signal(signal.SIGHUP, term)
+        _install_signal_wakeup(self.root)
 
         mod_line = f"  {self.mod_key.capitalize()} key snap: enabled" if self.mod_snap else ""
         print(f"LinuxZones v{__version__}")
