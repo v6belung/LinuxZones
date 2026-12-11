@@ -151,12 +151,13 @@ Each session appends a timestamped block. When running under systemd, logs are a
 
 ## Multiple monitors
 
-Zones are defined relative to the full X11 screen, which spans all monitors. Keep zones within a monitor by constraining their coordinates to that monitor's fraction.
+With more than one monitor, each monitor gets its own layout, and zone coordinates are fractions of **that monitor** (0.0–1.0), not of the whole desktop. A `halves` layout on a 1920×1080 monitor therefore splits that monitor in two, wherever it sits.
 
-**Two 1920×1080 monitors side by side (total 3840×1080):**
+In the Layout Editor, pick a monitor in the monitor dropdown and select the layout it should use. A monitor without its own choice ("All monitors (shared layout)") uses the active layout — the overlay shows those zones there, and that is what a window snaps to.
 
-| Zone | x | y | w | h |
-|---|---|---|---|---|
+Plugging in, unplugging or rearranging monitors, or changing the resolution, is picked up the next time the overlay opens — no restart needed.
+
+---|---|---|---|---|
 | Left monitor — left half  | 0.00 | 0.00 | 0.25 | 1.00 |
 | Left monitor — right half | 0.25 | 0.00 | 0.25 | 1.00 |
 | Right monitor — left half | 0.50 | 0.00 | 0.25 | 1.00 |
