@@ -5,8 +5,11 @@ on:
     tags:
       - 'v*'
 
+# Read-only by default; only the job that publishes the release gets write.
+# (Top-level write used to flow into the reusable test job too, which runs
+# unpinned `pip install` from PyPI.)
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test:
@@ -15,6 +18,8 @@ jobs:
   build-deb:
     needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
@@ -23,17 +28,29 @@ jobs:
 
       - name: Get version
         id: ver
+        # The tag comes in through env, never expression-interpolated into the
+        # script, so a tag name can't inject shell.
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          echo "version=$(python3 -c "
+          version="$(python3 -c "
           import re
           print(re.search(r'__version__ = [\"\'](.*?)[\"\']', open('linuxzones/__init__.py').read()).group(1))
-          ")" >> $GITHUB_OUTPUT
+          ")"
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::Tag $TAG does not match __version__ $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          DEB: linuxzones_${{ steps.ver.outputs.version }}_all.deb
         run: |
-          gh release create "${{ github.ref_name }}" \
-            --title "LinuxZones ${{ github.ref_name }}" \
+          sha256sum "$DEB" > "$DEB.sha256"
+          gh release create "$TAG" \
+            --title "LinuxZones $TAG" \
             --generate-notes \
-            "linuxzones_${{ steps.ver.outputs.version }}_all.deb"
+            "$DEB" "$DEB.sha256"

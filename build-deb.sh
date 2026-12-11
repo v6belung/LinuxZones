@@ -52,9 +52,14 @@ fi
 # ── launcher ─────────────────────────────────────────────────────────────────
 # Sets PYTHONPATH so Python finds the linuxzones package in /usr/lib/linuxzones/,
 # then uses -m to invoke it as a module (respects __main__.py entry point).
+# `-m` puts the CWD first on sys.path, so a module planted where the user
+# happens to be (e.g. json.py in ~/Downloads) would be imported; cd / first.
+# (`python3 -P` would also do it, but needs 3.11 and we support 3.10.)
+# LinuxZones takes no path arguments, so changing directory is harmless.
 cat > "$PKG/usr/bin/linuxzones" << 'EOF'
 #!/usr/bin/env bash
 export PYTHONPATH=/usr/lib/linuxzones${PYTHONPATH:+:$PYTHONPATH}
+cd / || exit 1
 exec -a linuxzones python3 -m linuxzones "$@"
 EOF
 chmod 755 "$PKG/usr/bin/linuxzones"
